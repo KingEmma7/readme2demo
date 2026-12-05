@@ -141,21 +141,96 @@ def _export_worktree(sandbox: Sandbox, run_dir: Path) -> None:
         shutil.rmtree(dest, ignore_errors=True)
 
 
+def _cwd_groups(line: str) -> Optional[tuple[str, list[str]]]:
+    """Mask complete single-line shell groups without evaluating their contents.
+
+    Retain group bodies separately so an inner cd can invalidate cwd. Quotes
+    have their own context inside substitutions, including quoted/nested ones.
+    An unfinished group or quote may span lines, so it ends the analysis.
+    """
+    groups: list[str] = []
+
+    def scan(start: int, closing: str = "", depth: int = 0) -> Optional[tuple[str, int]]:
+        if depth > 32:
+            return None  # bounded static analysis, not an arbitrary shell parser
+        parts: list[str] = []
+        i = start
+        while i < len(line):
+            char = line[i]
+            if closing and char == closing:
+                return "".join(parts), i + 1
+            if char == "\\":
+                if i + 1 == len(line):
+                    return None
+                parts.append(line[i:i + 2])
+                i += 2
+                continue
+            if closing != '"' and char == "'":
+                end = line.find("'", i + 1)
+                if end == -1:
+                    return None
+                parts.append(line[i:end + 1])
+                i = end + 1
+                continue
+            if char == '"' and closing != '"':
+                quoted = scan(i + 1, '"', depth + 1)
+                if quoted is None:
+                    return None
+                text, i = quoted
+                parts.append('"' + text + '"')
+                continue
+            if closing != '"' and char == "#" and (
+                i == start or line[i - 1].isspace() or line[i - 1] in ";&|()<>"
+            ):
+                break
+            opener = ""
+            if line.startswith("$(", i):
+                opener = "$("
+            elif char == "`":
+                opener = "`"
+            elif closing != '"':
+                if line.startswith(("<(", ">("), i):
+                    opener = line[i:i + 2]
+                elif char == "(":
+                    opener = "("
+                elif char == ")":
+                    return None
+            if opener:
+                group = scan(i + len(opener), "`" if opener == "`" else ")", depth + 1)
+                if group is None or not group[0].strip():
+                    return None  # also excludes function headers such as name()
+                body, i = group
+                groups.append(body)
+                # Preserve expansion uncertainty in a command or variable name.
+                parts.append("${__cwd_opaque__}" if opener in {"$(", "`"} else "__cwd_group__")
+                continue
+            parts.append(char)
+            i += 1
+        return None if closing else ("".join(parts), i)
+
+    parsed = scan(0)
+    return (parsed[0], groups) if parsed is not None else None
+
+
 def _cwd_segments(line: str) -> Optional[tuple[list[list[str]], bool]]:
     """Split simple chains while retaining quotes for cd's tilde handling.
 
-    Pipes and redirects make a line opaque, but need not end later analysis.
+    Pipes, redirects and complete shell groups make a line opaque.
     Structural syntax still stops it so a shell body cannot masquerade as cd.
     """
+    grouped = _cwd_groups(line)
+    if grouped is None:
+        return None
+    line, groups = grouped
     tokens = re.finditer(
         r"""\s+|(?P<comment>\#.*)|(?P<heredoc><<)|(?P<chain>&&|;)|"""
-        r"(?P<pipe>\|[|&]?)|(?P<redirect><>|>\||[<>]&|&>>?|>>?|<)|"
+        r"(?P<pipe>\|[|&]?)|(?P<redirect><>|>\||[<>]&|&>>?|>>?|<)|(?P<background>&)|"
         r"""(?P<word>(?:[^\s'"\\;&|()<>]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+)"""
         r"|(?P<unsupported>.)",
         line,
     )
     segments: list[list[str]] = [[]]
-    opaque = False
+    opaque = bool(groups)
     redirect_target = False
     segment_has_redirect = False
     trailing_semicolon = False
@@ -165,15 +240,15 @@ def _cwd_segments(line: str) -> Optional[tuple[list[list[str]], bool]]:
             break
         if token.lastgroup in {"unsupported", "heredoc"}:
             return None
-        if token.lastgroup in {"chain", "pipe", "redirect"} and redirect_target:
+        if token.lastgroup in {"chain", "pipe", "redirect", "background"} and redirect_target:
             return None
-        if token.lastgroup in {"chain", "pipe"}:
+        if token.lastgroup in {"chain", "pipe", "background"}:
             if not segments[-1] and not segment_has_redirect:
                 return None
             segments.append([])
             segment_has_redirect = False
-            opaque |= token.lastgroup == "pipe"
-            trailing_semicolon = token.group() == ";"
+            opaque |= token.lastgroup in {"pipe", "background"}
+            trailing_semicolon = token.group() in {";", "&"}
         elif token.lastgroup == "redirect":
             opaque = redirect_target = True
             trailing_semicolon = False
@@ -192,6 +267,13 @@ def _cwd_segments(line: str) -> Optional[tuple[list[list[str]], bool]]:
     ):
         return None  # a trailing pipe/redirect may continue on the next line
     for segment in segments:
+        # Ordinary assignments (e.g. VERSION=$(cat VERSION)) do not change cwd.
+        # Environment changes affecting cd itself remain outside the analysis.
+        while segment and re.match(r"\w+=", shlex.split(segment[0])[0]):
+            if shlex.split(segment[0])[0].split("=")[0] in {"HOME", "CDPATH", "OLDPWD", "PWD"}:
+                return None
+            segment.pop(0)
+            opaque = True
         if not segment:
             continue
         # Do not mistake conditional/function bodies for executed commands,
@@ -204,17 +286,21 @@ def _cwd_segments(line: str) -> Optional[tuple[list[list[str]], bool]]:
         command = shlex.split(segment[0])[0]
         if (
             command in {"source", ".", "eval", "command", "builtin", "pushd", "popd"}
-            or re.match(r"\w+=", command)
             or any(char in command for char in "$`")
         ):
             return None
         if command in {"export", "unset", "readonly", "declare", "typeset"} and any(
             shlex.split(word)[0].split("=")[0] in {"HOME", "CDPATH", "OLDPWD", "PWD"}
-            or any(char in word for char in "$`")
+            or any(char in shlex.split(word)[0].split("=")[0] for char in "$`")
             for word in segment[1:]
         ):
             return None
         segment[0] = command
+    for body in groups:
+        parsed_body = _cwd_segments(body)
+        if parsed_body is None:
+            return None
+        segments.extend(parsed_body[0])
     return segments, opaque
 
 
@@ -257,7 +343,8 @@ def cwd_hints(script_text: str) -> list[str]:
 
     Tracks literal cd operands in simple &&/; chains, assuming they succeed.
     Unknown targets suppress hints until a known directory is restored;
-    ordinary pipes/redirects preserve cwd, but an obscured cd makes it unknown.
+    ordinary pipes/redirects and single-line shell groups preserve cwd, but an
+    obscured cd makes it unknown. Background commands are opaque in the same way.
     Unsupported structural syntax stops analysis. No commands are executed.
     """
     rel_re = re.compile(r"(^|\s)(\./|\-e \.($|\s)|\.($|\s))")
